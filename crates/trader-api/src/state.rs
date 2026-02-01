@@ -1,0 +1,451 @@
+//! 모든 핸들러에서 공유되는 애플리케이션 상태.
+//!
+//! AppState는 모든 API 핸들러에서 공유되는 상태를 관리합니다.
+//! Arc로 래핑되어 여러 요청 간에 안전하게 공유됩니다.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+use uuid::Uuid;
+use trader_strategy::StrategyEngine;
+use trader_risk::RiskManager;
+use trader_execution::OrderExecutor;
+use trader_exchange::connector::kis::{KisKrClient, KisUsClient, KisOAuth};
+use trader_core::crypto::CredentialEncryptor;
+use trader_data::{SymbolResolver, RedisCache, RedisConfig};
+use trader_analytics::ml::MlService;
+
+use crate::websocket::{SharedSubscriptionManager, ServerMessage};
+
+/// KIS 국내/해외 클라이언트 쌍.
+///
+/// 토큰 재사용을 위해 credential_id별로 캐싱됩니다.
+pub struct KisClientPair {
+    pub kr: Arc<KisKrClient>,
+    pub us: Arc<KisUsClient>,
+}
+
+impl KisClientPair {
+    /// 새 클라이언트 쌍 생성.
+    pub fn new(kr: KisKrClient, us: KisUsClient) -> Self {
+        Self {
+            kr: Arc::new(kr),
+            us: Arc::new(us),
+        }
+    }
+}
+
+/// 애플리케이션 공유 상태.
+///
+/// 이 구조체는 모든 API 핸들러에서 접근할 수 있는 공유 리소스를 포함합니다.
+/// Axum의 State extractor를 통해 핸들러에 주입됩니다.
+#[derive(Clone)]
+pub struct AppState {
+    /// 전략 실행 엔진 - 전략 등록, 시작/중지, 신호 처리
+    pub strategy_engine: Arc<RwLock<StrategyEngine>>,
+
+    /// 리스크 매니저 - 주문 검증, 일일 손실 한도, 변동성 필터
+    pub risk_manager: Arc<RwLock<RiskManager>>,
+
+    /// 주문 실행기 - 신호→주문 변환, 포지션 추적
+    pub executor: Arc<RwLock<OrderExecutor>>,
+
+    /// 데이터베이스 연결 풀 (TimescaleDB/PostgreSQL)
+    pub db_pool: Option<sqlx::PgPool>,
+
+    /// Redis 캐시 (trader-data의 RedisCache 활용)
+    /// 전략 목록, 심볼 정보, 백테스트 결과 등 캐싱에 사용
+    pub cache: Option<Arc<RedisCache>>,
+
+    /// KIS 국내 주식 클라이언트 (한국투자증권 API)
+    pub kis_kr_client: Option<Arc<KisKrClient>>,
+
+    /// KIS 해외 주식 클라이언트 (한국투자증권 API - 미국 등)
+    pub kis_us_client: Option<Arc<KisUsClient>>,
+
+    /// credential_id별 KIS 클라이언트 캐시.
+    ///
+    /// 매 요청마다 새 클라이언트를 생성하면 토큰 발급 제한(1분 1회)에 걸리므로,
+    /// 캐시된 클라이언트를 재사용합니다.
+    pub kis_clients_cache: Arc<RwLock<HashMap<Uuid, Arc<KisClientPair>>>>,
+
+    /// app_key 기반 KisOAuth 캐시 (토큰 공유).
+    ///
+    /// 동일한 app_key를 사용하는 모든 클라이언트(국내/해외, 실계좌/모의투자)가
+    /// OAuth를 공유하여 토큰 발급 rate limit (1분 1회)을 우회합니다.
+    ///
+    /// 키: "app_key:environment" (예: "PSxxxxxx:real" 또는 "PSxxxxxx:paper")
+    pub kis_oauth_cache: Arc<RwLock<HashMap<String, Arc<KisOAuth>>>>,
+
+    /// 자격증명 암호화 관리자 (AES-256-GCM)
+    pub encryptor: Option<Arc<CredentialEncryptor>>,
+
+    /// WebSocket 구독 관리자 - 실시간 이벤트 브로드캐스트
+    pub subscriptions: Option<SharedSubscriptionManager>,
+
+    /// 심볼 변환 서비스 - 심볼 정규화 및 display name 제공
+    pub symbol_resolver: Option<Arc<SymbolResolver>>,
+
+    /// ML 서비스 - 패턴 인식, 피처 추출, 가격 예측
+    pub ml_service: Arc<RwLock<MlService>>,
+
+    /// 서버 시작 시간 (업타임 계산용)
+    pub started_at: chrono::DateTime<chrono::Utc>,
+
+    /// API 버전
+    pub version: String,
+}
+
+impl AppState {
+    /// 새로운 AppState 생성.
+    ///
+    /// # 인자
+    /// * `strategy_engine` - 전략 실행 엔진
+    /// * `risk_manager` - 리스크 매니저
+    /// * `executor` - 주문 실행기
+    pub fn new(
+        strategy_engine: StrategyEngine,
+        risk_manager: RiskManager,
+        executor: OrderExecutor,
+    ) -> Self {
+        // 환경변수에서 암호화 마스터 키 로드 시도
+        let encryptor = std::env::var("ENCRYPTION_MASTER_KEY")
+            .ok()
+            .and_then(|key| CredentialEncryptor::new(&key).ok())
+            .map(Arc::new);
+
+        // ML 서비스 초기화 (기본 설정으로 시작, 필요시 ONNX 모델 로드)
+        let ml_service = MlService::with_defaults()
+            .expect("Failed to create MlService");
+
+        Self {
+            strategy_engine: Arc::new(RwLock::new(strategy_engine)),
+            risk_manager: Arc::new(RwLock::new(risk_manager)),
+            executor: Arc::new(RwLock::new(executor)),
+            db_pool: None,
+            cache: None,
+            kis_kr_client: None,
+            kis_us_client: None,
+            kis_clients_cache: Arc::new(RwLock::new(HashMap::new())),
+            kis_oauth_cache: Arc::new(RwLock::new(HashMap::new())),
+            encryptor,
+            subscriptions: None,
+            symbol_resolver: None,
+            ml_service: Arc::new(RwLock::new(ml_service)),
+            started_at: chrono::Utc::now(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+
+    /// 자격증명 암호화 관리자 설정.
+    pub fn with_encryptor(mut self, encryptor: CredentialEncryptor) -> Self {
+        self.encryptor = Some(Arc::new(encryptor));
+        self
+    }
+
+    /// 암호화 관리자 설정 여부 확인.
+    pub fn has_encryptor(&self) -> bool {
+        self.encryptor.is_some()
+    }
+
+    /// 데이터베이스 연결 설정.
+    ///
+    /// DB 연결이 설정되면 SymbolResolver도 자동으로 생성됩니다.
+    pub fn with_db_pool(mut self, pool: sqlx::PgPool) -> Self {
+        // SymbolResolver 생성 (DB 연결 필요)
+        self.symbol_resolver = Some(Arc::new(SymbolResolver::new(pool.clone())));
+        self.db_pool = Some(pool);
+        self
+    }
+
+    /// Redis 캐시 설정.
+    ///
+    /// trader-data의 RedisCache를 사용하여 API 응답 캐싱을 활성화합니다.
+    /// 전략 목록(5분 TTL), 심볼 정보(1시간 TTL) 등 자주 조회되는 데이터를 캐싱합니다.
+    pub fn with_cache(mut self, cache: RedisCache) -> Self {
+        self.cache = Some(Arc::new(cache));
+        self
+    }
+
+    /// Redis URL에서 캐시 연결 생성 (편의 메서드).
+    pub async fn with_redis_url(mut self, redis_url: &str) -> Self {
+        let config = RedisConfig {
+            url: redis_url.to_string(),
+            default_ttl_secs: 300, // 기본 5분
+            pool_size: 10,
+        };
+        match RedisCache::connect(&config).await {
+            Ok(cache) => {
+                tracing::info!("Redis 캐시 연결 성공");
+                self.cache = Some(Arc::new(cache));
+            }
+            Err(e) => {
+                tracing::warn!("Redis 캐시 연결 실패: {}. 캐시 없이 계속합니다.", e);
+            }
+        }
+        self
+    }
+
+    /// KIS 국내 주식 클라이언트 설정.
+    ///
+    /// 한국투자증권 API를 통해 국내 주식/ETF 거래를 가능하게 합니다.
+    pub fn with_kis_kr_client(mut self, client: KisKrClient) -> Self {
+        self.kis_kr_client = Some(Arc::new(client));
+        self
+    }
+
+    /// KIS 해외 주식 클라이언트 설정.
+    ///
+    /// 한국투자증권 API를 통해 해외(미국) 주식/ETF 거래를 가능하게 합니다.
+    pub fn with_kis_us_client(mut self, client: KisUsClient) -> Self {
+        self.kis_us_client = Some(Arc::new(client));
+        self
+    }
+
+    /// WebSocket 구독 관리자 설정.
+    ///
+    /// REST API에서 실시간 이벤트를 브로드캐스트할 수 있게 합니다.
+    pub fn with_subscriptions(mut self, subscriptions: SharedSubscriptionManager) -> Self {
+        self.subscriptions = Some(subscriptions);
+        self
+    }
+
+    /// WebSocket 메시지 브로드캐스트.
+    ///
+    /// 연결된 모든 클라이언트에게 메시지를 전송합니다.
+    /// subscriptions가 설정되지 않은 경우 무시됩니다.
+    pub fn broadcast(&self, message: ServerMessage) {
+        if let Some(ref subs) = self.subscriptions {
+            let _ = subs.broadcast(message);
+        }
+    }
+
+    /// WebSocket 구독 관리자 설정 여부 확인.
+    pub fn has_subscriptions(&self) -> bool {
+        self.subscriptions.is_some()
+    }
+
+    /// 서버 업타임(초) 반환.
+    pub fn uptime_secs(&self) -> i64 {
+        chrono::Utc::now()
+            .signed_duration_since(self.started_at)
+            .num_seconds()
+    }
+
+    /// 데이터베이스 연결 상태 확인.
+    pub async fn is_db_healthy(&self) -> bool {
+        if let Some(pool) = &self.db_pool {
+            sqlx::query("SELECT 1")
+                .fetch_one(pool)
+                .await
+                .is_ok()
+        } else {
+            false
+        }
+    }
+
+    /// Redis 캐시 연결 상태 확인.
+    pub async fn is_redis_healthy(&self) -> bool {
+        if let Some(cache) = &self.cache {
+            cache.health_check().await.unwrap_or(false)
+        } else {
+            false
+        }
+    }
+
+    /// 캐시 설정 여부 확인.
+    pub fn has_cache(&self) -> bool {
+        self.cache.is_some()
+    }
+
+    /// KIS 국내 클라이언트 설정 여부 확인.
+    pub fn has_kis_kr_client(&self) -> bool {
+        self.kis_kr_client.is_some()
+    }
+
+    /// KIS 해외 클라이언트 설정 여부 확인.
+    pub fn has_kis_us_client(&self) -> bool {
+        self.kis_us_client.is_some()
+    }
+
+    /// KIS 클라이언트 전체 설정 여부 확인.
+    ///
+    /// 국내 또는 해외 클라이언트 중 하나라도 설정되어 있으면 true 반환.
+    pub fn has_kis_client(&self) -> bool {
+        self.has_kis_kr_client() || self.has_kis_us_client()
+    }
+
+    /// SymbolResolver 설정 여부 확인.
+    pub fn has_symbol_resolver(&self) -> bool {
+        self.symbol_resolver.is_some()
+    }
+
+    /// 여러 심볼의 display name을 배치로 조회.
+    ///
+    /// SymbolResolver가 설정되지 않은 경우 빈 HashMap 반환.
+    ///
+    /// # Arguments
+    /// * `symbols` - 조회할 심볼 목록
+    /// * `use_english` - 영문명 사용 여부
+    ///
+    /// # Returns
+    /// HashMap<심볼, display_name> (예: {"005930" => "005930(삼성전자)"})
+    pub async fn get_display_names(
+        &self,
+        symbols: &[String],
+        use_english: bool,
+    ) -> HashMap<String, String> {
+        if let Some(ref resolver) = self.symbol_resolver {
+            resolver
+                .get_display_names_batch(symbols, use_english)
+                .await
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        }
+    }
+
+    /// 단일 심볼의 display name 조회.
+    ///
+    /// SymbolResolver가 설정되지 않은 경우 원본 심볼 반환.
+    pub async fn get_display_name(&self, symbol: &str, use_english: bool) -> String {
+        if let Some(ref resolver) = self.symbol_resolver {
+            resolver
+                .to_display_string(symbol, use_english)
+                .await
+                .unwrap_or_else(|_| symbol.to_string())
+        } else {
+            symbol.to_string()
+        }
+    }
+
+    /// ONNX 모델을 로드하여 ML 예측 활성화.
+    ///
+    /// # Arguments
+    /// * `model_path` - ONNX 모델 파일 경로
+    /// * `model_name` - 모델 식별 이름
+    pub async fn load_ml_model(
+        &self,
+        model_path: impl AsRef<std::path::Path>,
+        model_name: &str,
+    ) -> Result<(), trader_analytics::ml::MlError> {
+        let ml_service = self.ml_service.read().await;
+        ml_service.load_onnx_model(model_path, model_name).await
+    }
+
+    /// 현재 로드된 ML 모델 이름 반환.
+    pub async fn current_ml_model(&self) -> String {
+        let ml_service = self.ml_service.read().await;
+        ml_service.current_model_name().await
+    }
+
+    /// ML 예측 기능 활성화 상태 확인.
+    pub async fn is_ml_prediction_enabled(&self) -> bool {
+        let ml_service = self.ml_service.read().await;
+        ml_service.is_prediction_enabled()
+    }
+
+    // =========================================================================
+    // 캐시 유틸리티 메서드
+    // =========================================================================
+
+    /// 캐시에서 값을 조회합니다.
+    ///
+    /// 캐시가 설정되지 않은 경우 None을 반환합니다.
+    pub async fn cache_get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
+        if let Some(cache) = &self.cache {
+            cache.get(key).await.ok().flatten()
+        } else {
+            None
+        }
+    }
+
+    /// 캐시에 값을 저장합니다.
+    ///
+    /// 캐시가 설정되지 않은 경우 아무 동작도 하지 않습니다.
+    pub async fn cache_set<T: serde::Serialize>(&self, key: &str, value: &T, ttl_secs: u64) {
+        if let Some(cache) = &self.cache {
+            let _ = cache.set_with_ttl(key, value, ttl_secs).await;
+        }
+    }
+
+    /// 캐시에서 값을 조회하거나, 없으면 fetch 함수를 호출하여 저장 후 반환합니다.
+    ///
+    /// # Arguments
+    /// * `key` - 캐시 키
+    /// * `ttl_secs` - TTL (초)
+    /// * `fetch` - 캐시 미스 시 호출할 async 함수
+    ///
+    /// # Example
+    /// ```ignore
+    /// let strategies = state.cache_get_or_fetch(
+    ///     "strategies:list",
+    ///     300, // 5분
+    ///     || async { fetch_strategies_from_db().await }
+    /// ).await;
+    /// ```
+    pub async fn cache_get_or_fetch<T, F, Fut>(&self, key: &str, ttl_secs: u64, fetch: F) -> T
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        // 캐시 조회 시도
+        if let Some(cached) = self.cache_get::<T>(key).await {
+            return cached;
+        }
+
+        // 캐시 미스: 데이터 fetch
+        let value = fetch().await;
+
+        // 캐시에 저장
+        self.cache_set(key, &value, ttl_secs).await;
+
+        value
+    }
+
+    /// 캐시 키를 무효화(삭제)합니다.
+    pub async fn cache_invalidate(&self, key: &str) {
+        if let Some(cache) = &self.cache {
+            let _ = cache.delete(key).await;
+        }
+    }
+
+    /// 패턴에 일치하는 모든 캐시 키를 무효화합니다.
+    ///
+    /// # Example
+    /// ```ignore
+    /// // 모든 전략 관련 캐시 삭제
+    /// state.cache_invalidate_pattern("strategies:*").await;
+    /// ```
+    pub async fn cache_invalidate_pattern(&self, pattern: &str) {
+        if let Some(cache) = &self.cache {
+            let _ = cache.delete_pattern(pattern).await;
+        }
+    }
+}
+
+/// 테스트용 AppState 생성 헬퍼.
+///
+/// 실제 DB 연결 없이 테스트할 수 있는 최소한의 상태를 생성합니다.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn create_test_state() -> AppState {
+    use rust_decimal_macros::dec;
+    use trader_strategy::EngineConfig;
+    use trader_risk::RiskConfig;
+    use trader_execution::ConversionConfig;
+
+    let strategy_engine = StrategyEngine::new(EngineConfig::default());
+    let risk_manager = RiskManager::new(RiskConfig::default(), dec!(10000));
+    let executor = OrderExecutor::new_complete(
+        RiskManager::new(RiskConfig::default(), dec!(10000)),
+        "test_exchange",
+        ConversionConfig::default(),
+    );
+    let ml_service = MlService::with_defaults()
+        .expect("Failed to create MlService for test");
+
+    let mut state = AppState::new(strategy_engine, risk_manager, executor);
+    state.ml_service = Arc::new(RwLock::new(ml_service));
+    state
+}
